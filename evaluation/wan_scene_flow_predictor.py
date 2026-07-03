@@ -6,6 +6,7 @@ predicted visibility. Loads a stage-2 release checkpoint and produces
 """
 
 import copy
+from pathlib import Path as import_path
 
 import torch
 import numpy as np
@@ -59,9 +60,16 @@ class WanSceneFlowPredictor(BasePredictor):
                  vis_separate_decoder=True,
                  pj_separate_encoder=True,
                  parallel_vae_decode=True,
-                 apply_speed_opts=True):
+                 apply_speed_opts=True,
+                 null_context_cache=None,
+                 num_threads=8):
         self.height = height
         self.parallel_vae_decode = parallel_vae_decode
+
+        # Limit CPU parallelism to avoid saturating all cores during model loading.
+        if num_threads > 0:
+            torch.set_num_threads(num_threads)
+            torch.set_num_interop_threads(min(num_threads, 4))
 
         # Process-wide speed optimizations (idempotent; safe to call repeatedly).
         if apply_speed_opts:
@@ -82,14 +90,22 @@ class WanSceneFlowPredictor(BasePredictor):
         self.vis_separate_decoder = vis_separate_decoder
         self.pj_separate_encoder = pj_separate_encoder
 
-        # 1. Load base Wan2.1 pipeline (DiT + VAE + T5)
+        # 1. Load base Wan2.1 pipeline (DiT + VAE, and optionally T5).
+        # When null_context_cache points to an existing file the T5 encoder
+        # (11 GB) is skipped entirely — the cached embedding is loaded below
+        # instead.  This reduces peak CPU RAM by ~11 GB during loading.
+        _skip_t5 = (null_context_cache is not None
+                    and import_path(null_context_cache).exists())
+        _model_configs = [
+            ModelConfig(model_id=model_id, origin_file_pattern="diffusion_pytorch_model*.safetensors"),
+            ModelConfig(model_id=model_id, origin_file_pattern="Wan2*_VAE.pth"),
+        ]
+        if not _skip_t5:
+            _model_configs.insert(1, ModelConfig(
+                model_id=model_id, origin_file_pattern="models_t5_umt5-xxl-enc-bf16.pth"))
         self.pipe = WanVideoPipeline.from_pretrained(
             torch_dtype=torch.bfloat16, device="cpu",
-            model_configs=[
-                ModelConfig(model_id=model_id, origin_file_pattern="diffusion_pytorch_model*.safetensors"),
-                ModelConfig(model_id=model_id, origin_file_pattern="models_t5_umt5-xxl-enc-bf16.pth"),
-                ModelConfig(model_id=model_id, origin_file_pattern="Wan2*_VAE.pth"),
-            ],
+            model_configs=_model_configs,
         )
         self.pipe.scheduler.set_timesteps(1000, training=True)
 
@@ -185,14 +201,28 @@ class WanSceneFlowPredictor(BasePredictor):
                     if sub_m is not None:
                         sub_m.to(memory_format=torch.channels_last)
 
-        # 9. Cache null text context
-        self.pipe.prompter.text_encoder.to(device=device)
-        with torch.no_grad():
-            self._null_context = self.pipe.prompter.encode_prompt(
-                "", positive=True, device=device,
+        # 9. Cache null text context.
+        # If a pre-computed cache file is provided and exists, load it directly
+        # (T5 was not loaded above, so this is the only code path that runs).
+        # Otherwise run T5 on-device to encode "" and optionally save for reuse.
+        if _skip_t5:
+            self._null_context = torch.load(
+                null_context_cache, map_location=device, weights_only=True,
             ).to(dtype=torch.bfloat16, device=device)
-        self.pipe.prompter.text_encoder.to(device="cpu")
-        torch.cuda.empty_cache()
+            print(f"  Null context loaded from cache {null_context_cache} "
+                  f"(shape: {self._null_context.shape})")
+        else:
+            self.pipe.prompter.text_encoder.to(device=device)
+            with torch.no_grad():
+                self._null_context = self.pipe.prompter.encode_prompt(
+                    "", positive=True, device=device,
+                ).to(dtype=torch.bfloat16, device=device)
+            self.pipe.prompter.text_encoder.to(device="cpu")
+            torch.cuda.empty_cache()
+            if null_context_cache is not None:
+                import_path(null_context_cache).parent.mkdir(parents=True, exist_ok=True)
+                torch.save(self._null_context.cpu(), null_context_cache)
+                print(f"  Null context saved to {null_context_cache}")
 
         print(f"WanSceneFlowPredictor loaded from {checkpoint_path}")
 
