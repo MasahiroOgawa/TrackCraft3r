@@ -1,0 +1,36 @@
+[project]
+name = "trackcraft3r"
+version = "0.1.0"
+description = "Dense 3D tracking via video diffusion transformers (uv setup)"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.0.0",
+    "torchvision",
+    "transformers",
+    "imageio[ffmpeg]",
+    "safetensors",
+    "einops",
+    "sentencepiece",
+    "protobuf",
+    "modelscope",
+    "ftfy",
+    "pynvml",
+    "pandas",
+    "accelerate",
+    "peft",
+    "viser",
+    "scipy",
+    "matplotlib",
+    "diffusers",
+    "huggingface-hub[cli]",
+]
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cu121" }]
+torchvision = [{ index = "pytorch-cu121" }]
+
+[[tool.uv.index]]
+name = "pytorch-cu121"
+url = "https://download.pytorch.org/whl/cu121"
+explicit = true
