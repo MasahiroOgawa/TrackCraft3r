@@ -228,32 +228,87 @@ class WanSceneFlowPredictor(BasePredictor):
 
     # ------------------------------------------------------------------
     def _load_checkpoint(self, checkpoint_path):
-        ckpt = load_state_dict(checkpoint_path, torch_dtype=torch.bfloat16)
-        dit_sd, vae_sd, vae_vis_sd, vae_pj_sd = {}, {}, {}, {}
-        for key, val in ckpt.items():
-            # vae_vis / vae_pj must be checked BEFORE vae (substring match).
-            if key.startswith("pipe.vae_vis."):
-                vae_vis_sd[key[len("pipe.vae_vis."):]] = val
-            elif key.startswith("pipe.vae_pj."):
-                vae_pj_sd[key[len("pipe.vae_pj."):]] = val
-            elif key.startswith("pipe.vae."):
-                vae_sd[key[len("pipe.vae."):]] = val
-            elif key.startswith("pipe.dit."):
-                dit_sd[key[len("pipe.dit."):]] = val
+        """Stream checkpoint tensors directly into model parameters in-place.
 
-        if dit_sd:
-            r = self.pipe.dit.load_state_dict(dit_sd, strict=False)
-            print(f"  DiT loaded: {len(dit_sd)} keys "
-                  f"(unexpected={len(r.unexpected_keys)}, missing={len(r.missing_keys)})")
-        if vae_sd:
-            self.pipe.vae.load_state_dict(vae_sd, strict=False)
-            print(f"  VAE loaded: {len(vae_sd)} keys")
-        if vae_vis_sd and self.pipe.vae_vis is not None:
-            self.pipe.vae_vis.load_state_dict(vae_vis_sd, strict=False)
-            print(f"  VAE_vis loaded: {len(vae_vis_sd)} keys")
-        if vae_pj_sd and self.pipe.vae_pj is not None:
-            self.pipe.vae_pj.load_state_dict(vae_pj_sd, strict=False)
-            print(f"  VAE_pj loaded: {len(vae_pj_sd)} keys")
+        Avoids building a full intermediate dict (which would hold the entire
+        checkpoint in RAM simultaneously with the model weights).  Each tensor
+        is read from the safetensors file, copied in-place, then freed — peak
+        extra RAM = size of the single largest tensor, not the whole checkpoint.
+        Falls back to the original dict-based path for non-safetensors files.
+        """
+        if not checkpoint_path.endswith(".safetensors"):
+            # Fallback: pth / bin files use torch.load (already sequential).
+            ckpt = load_state_dict(checkpoint_path, torch_dtype=torch.bfloat16)
+            dit_sd, vae_sd, vae_vis_sd, vae_pj_sd = {}, {}, {}, {}
+            for key, val in ckpt.items():
+                if key.startswith("pipe.vae_vis."):
+                    vae_vis_sd[key[len("pipe.vae_vis."):]] = val
+                elif key.startswith("pipe.vae_pj."):
+                    vae_pj_sd[key[len("pipe.vae_pj."):]] = val
+                elif key.startswith("pipe.vae."):
+                    vae_sd[key[len("pipe.vae."):]] = val
+                elif key.startswith("pipe.dit."):
+                    dit_sd[key[len("pipe.dit."):]] = val
+            if dit_sd:
+                r = self.pipe.dit.load_state_dict(dit_sd, strict=False)
+                print(f"  DiT loaded: {len(dit_sd)} keys "
+                      f"(unexpected={len(r.unexpected_keys)}, missing={len(r.missing_keys)})")
+            if vae_sd:
+                self.pipe.vae.load_state_dict(vae_sd, strict=False)
+                print(f"  VAE loaded: {len(vae_sd)} keys")
+            if vae_vis_sd and self.pipe.vae_vis is not None:
+                self.pipe.vae_vis.load_state_dict(vae_vis_sd, strict=False)
+                print(f"  VAE_vis loaded: {len(vae_vis_sd)} keys")
+            if vae_pj_sd and self.pipe.vae_pj is not None:
+                self.pipe.vae_pj.load_state_dict(vae_pj_sd, strict=False)
+                print(f"  VAE_pj loaded: {len(vae_pj_sd)} keys")
+            return
+
+        from safetensors import safe_open
+
+        # Order: vae_vis / vae_pj must be checked before vae (prefix is a substring).
+        prefix_model_pairs = [
+            ("pipe.vae_vis.", self.pipe.vae_vis),
+            ("pipe.vae_pj.", self.pipe.vae_pj),
+            ("pipe.vae.", self.pipe.vae),
+            ("pipe.dit.", self.pipe.dit),
+        ]
+        # Build {stripped_key → parameter_or_buffer} lookups per sub-model.
+        lookups = {}
+        for prefix, model in prefix_model_pairs:
+            if model is None:
+                continue
+            sd = dict(model.named_parameters())
+            sd.update(dict(model.named_buffers()))
+            lookups[prefix] = (model, sd)
+
+        counts = {prefix: 0 for prefix, _ in prefix_model_pairs}
+        skipped = 0
+
+        with safe_open(checkpoint_path, framework="pt", device="cpu") as f:
+            for key in f.keys():
+                matched = False
+                for prefix, (model, sd) in lookups.items():
+                    if key.startswith(prefix):
+                        local_key = key[len(prefix):]
+                        tensor = f.get_tensor(key).to(torch.bfloat16)
+                        if local_key in sd and sd[local_key] is not None:
+                            with torch.no_grad():
+                                sd[local_key].copy_(tensor)
+                            counts[prefix] += 1
+                        else:
+                            skipped += 1
+                        del tensor
+                        matched = True
+                        break
+                if not matched:
+                    skipped += 1
+
+        for prefix, cnt in counts.items():
+            if cnt > 0:
+                print(f"  {prefix.rstrip('.')}: {cnt} tensors streamed in-place")
+        if skipped:
+            print(f"  ({skipped} checkpoint keys skipped — not in any sub-model)")
 
     # ------------------------------------------------------------------
     def _resize(self, images_pil):
