@@ -67,9 +67,13 @@ class WanSceneFlowPredictor(BasePredictor):
         self.parallel_vae_decode = parallel_vae_decode
 
         # Limit CPU parallelism to avoid saturating all cores during model loading.
+        # set_num_interop_threads can only be called once; ignore if already set.
         if num_threads > 0:
             torch.set_num_threads(num_threads)
-            torch.set_num_interop_threads(min(num_threads, 4))
+            try:
+                torch.set_num_interop_threads(min(num_threads, 4))
+            except RuntimeError:
+                pass
 
         # Process-wide speed optimizations (idempotent; safe to call repeatedly).
         if apply_speed_opts:
