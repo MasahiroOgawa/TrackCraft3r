@@ -80,7 +80,9 @@ def load_state_dict_from_safetensors(file_path, torch_dtype=None, device="cpu"):
 
 
 def load_state_dict_from_bin(file_path, torch_dtype=None, device="cpu"):
-    state_dict = torch.load(file_path, map_location=device, weights_only=True)
+    # mmap=True memory-maps the file instead of reading it all at once, which
+    # spreads the I/O over access time and reduces PSI spikes from large pth files.
+    state_dict = torch.load(file_path, map_location=device, weights_only=True, mmap=True)
     if torch_dtype is not None:
         for i in state_dict:
             if isinstance(state_dict[i], torch.Tensor):
